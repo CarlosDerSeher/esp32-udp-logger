@@ -18,19 +18,19 @@ config ESP32_UDP_LOGGER_RX_PORT
 
 config ESP32_UDP_LOGGER_MAX_LINE
     int "Max log line length"
-    default 256
+    default 192
     range 64 2048
     depends on ESP32_UDP_LOGGER_ENABLED
 
 config ESP32_UDP_LOGGER_QUEUE_DEPTH
     int "Queue depth (# of buffered log lines)"
-    default 32
+    default 16
     range 4 256
     depends on ESP32_UDP_LOGGER_ENABLED
 
 config ESP32_UDP_LOGGER_TASK_STACK
     int "Sender task stack (bytes)"
-    default 3072
+    default 2560
     range 2048 16384
     depends on ESP32_UDP_LOGGER_ENABLED
 
@@ -51,9 +51,13 @@ config ESP32_UDP_LOGGER_PREFIX_DEVICE
     depends on ESP32_UDP_LOGGER_ENABLED
 
 config ESP32_UDP_LOGGER_ENABLE_MDNS
-    bool "Enable mDNS hostname (esp32-udp-logger-XXXX.local)"
+    bool "Use mDNS (started by the application)"
     default y
     depends on ESP32_UDP_LOGGER_ENABLED
+    help
+        The logger never starts mDNS or changes its hostname; the application
+        does that. With this on, the logger adds its service (below) once mDNS
+        is running.
 
 config ESP32_UDP_LOGGER_AUTOSTART_INIT_NETIF
     bool "Call esp_netif_init() in esp32_udp_logger_autostart()"

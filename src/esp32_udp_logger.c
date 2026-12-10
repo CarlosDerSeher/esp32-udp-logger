@@ -20,6 +20,8 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 
 #if CONFIG_ESP32_UDP_LOGGER_ENABLE_MDNS
 #include "mdns.h"
@@ -94,7 +96,7 @@ int esp32_udp_logger_set_hostname(const char *str)
 {
   if (!str || s_hostname[0] != 0) return -1;
 
-  snprintf(s_hostname, sizeof(s_hostname), str);
+  snprintf(s_hostname, sizeof(s_hostname), "%s", str);
   
   return 0;
 }
@@ -127,25 +129,24 @@ static bool compute_broadcast_from_any_netif(struct in_addr *out)
   return false;
 }
 
+/*
+ * The application owns mDNS (its init, hostname and instance name). The
+ * logger only adds its service, once mDNS is running, so this is retried on
+ * every IP event until then. It used to call mdns_init() and set the hostname itself,
+ * which replaced the device's own name (<hostname>.local stopped resolving).
+ */
 static void mdns_start_once(void)
 {
-#if CONFIG_ESP32_UDP_LOGGER_ENABLE_MDNS
+#if CONFIG_ESP32_UDP_LOGGER_ENABLE_MDNS && CONFIG_ESP32_UDP_LOGGER_SERVICE
   static bool done = false;
   if (done) return;
-  done = true;
-
-  make_hostname_once();
-
-  esp_err_t e = mdns_init();
-  if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return;
-
-  (void)mdns_hostname_set(s_hostname);
-  (void)mdns_instance_name_set(s_hostname);
-
-#if CONFIG_ESP32_UDP_LOGGER_SERVICE
-  (void)mdns_service_add(NULL, "_esp32udplog", "_udp",
-                         CONFIG_ESP32_UDP_LOGGER_RX_PORT, NULL, 0);
-#endif
+  char host[MDNS_NAME_BUF_LEN];
+  if (mdns_hostname_get(host) != ESP_OK) return;  // mDNS not running yet
+  done = true;  // one try: an error (e.g. no free service slot) is logged by mdns
+  if (!mdns_service_exists("_esp32udplog", "_udp", NULL)) {
+    (void)mdns_service_add(NULL, "_esp32udplog", "_udp",
+                           CONFIG_ESP32_UDP_LOGGER_RX_PORT, NULL, 0);
+  }
 #endif
 }
 
@@ -166,10 +167,9 @@ static void ensure_sockets(void)
       if (bind(s_rx_sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
         close(s_rx_sock);
         s_rx_sock = -1;
-      } else {
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-        (void)setsockopt(s_rx_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
       }
+      // No receive timeout: rx_task blocks until a command arrives. A timeout
+      // woke the CPU 5 times a second, also out of light sleep.
     }
   }
 }
@@ -199,7 +199,17 @@ static log_item_t *take_item(void)
     return NULL;
   }
 #else
-  (void)xQueueReceive(s_free_q, &item, portMAX_DELAY);
+  // Never wait in tx_task (it is the one that returns the buffers), in an
+  // ISR or with the scheduler stopped.
+  TickType_t wait = portMAX_DELAY;
+  if (xPortInIsrContext() || xTaskGetSchedulerState() != taskSCHEDULER_RUNNING ||
+      xTaskGetCurrentTaskHandle() == s_tx_task) {
+    wait = 0;
+  }
+  if (xQueueReceive(s_free_q, &item, wait) != pdTRUE) {
+    s_drop_count++;
+    return NULL;
+  }
 #endif
   return item;
 }
@@ -233,7 +243,10 @@ static int udp_vprintf(const char *fmt, va_list ap)
   }
 
   size_t len = (size_t)p + (size_t)n;
-  if (len >= cap) len = cap - 1;  // truncated by vsnprintf
+  if (len >= cap) {  // truncated by vsnprintf: keep the line break
+    len = cap - 1;
+    item->data[len - 1] = '\n';
+  }
   item->len = (uint16_t)len;
   (void)xQueueSend(s_q, &item, 0);  // never full: holds at most all buffers
 
@@ -444,6 +457,7 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
   lock_take();
   update_broadcast_dest();
   maybe_start_tasks_locked();
+  if (s_started) mdns_start_once();
   lock_give();
 }
 
@@ -467,11 +481,14 @@ void esp32_udp_logger_autostart(void)
 
   if (!s_pool) {
     const int depth = CONFIG_ESP32_UDP_LOGGER_QUEUE_DEPTH;
-    log_item_t *pool = calloc(depth, sizeof(log_item_t));
+    // PSRAM if there is any: the lines are only touched by tasks
+    log_item_t *pool = heap_caps_calloc_prefer(depth, sizeof(log_item_t), 2,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                               MALLOC_CAP_DEFAULT);
     QueueHandle_t free_q = xQueueCreate(depth, sizeof(log_item_t *));
     QueueHandle_t q = xQueueCreate(depth, sizeof(log_item_t *));
     if (!pool || !free_q || !q) {
-      free(pool);
+      heap_caps_free(pool);
       if (free_q) vQueueDelete(free_q);
       if (q) vQueueDelete(q);
       return;
@@ -483,6 +500,9 @@ void esp32_udp_logger_autostart(void)
     s_free_q = free_q;
     s_q = q;
     s_pool = pool;
+    ESP_LOGI("udp_logger", "%d lines of %d B (%u B) in %s", depth,
+             CONFIG_ESP32_UDP_LOGGER_MAX_LINE, (unsigned)(depth * sizeof(log_item_t)),
+             esp_ptr_external_ram(pool) ? "PSRAM" : "internal RAM");
   }
 
   make_hostname_once();
